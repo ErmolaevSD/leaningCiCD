@@ -10,7 +10,7 @@ WORKDIR /app
 
 RUN addgroup -S appgroup && adduser -S appuser -G appgroup
 
-COPY --from=builder --chown=appuser:appgroup /build/target/*.jar app.jar
+COPY --from=builder --chown=appuser:appgroup /build/target/leaningCICD-1.0-SNAPSHOT.jar app.jar
 
 USER appuser
 EXPOSE 8080
