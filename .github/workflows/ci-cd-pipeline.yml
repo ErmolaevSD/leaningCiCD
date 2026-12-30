@@ -1,129 +1,212 @@
-name: Leaning CI/CD Pipeline
-
+name: Java CI/CD
 on:
-  push:
-    branches: [ main ]
-    tags: ['v*']
   pull_request:
-    branches: [ main ]
+    branches: [main, develop]
+  push:
+    branches: [main, develop]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
-  build-test:
+  security:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [sast, sca, secrets]
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-
-      - name: Set up JDK
-        uses: actions/setup-java@v5
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        if: matrix.check == 'sca'
         with:
-          distribution: 'temurin'
+          distribution: temurin
           java-version: '21'
-          cache: 'maven'
-
-      - name: Run tests + quality checks
-        run: ./mvnw verify -B
-
-      - name: Upload SpotBugs report
-        if: always()
-        uses: actions/upload-artifact@v4
+      - name: Semgrep Java rules
+        if: matrix.check == 'sast'
+        run: |
+          docker run --rm -v "$PWD:/src:ro" -w /src semgrep/semgrep:latest \
+            semgrep scan --config p/java --metrics=off --error --json src/main/java > "$RUNNER_TEMP/sast.json"
+      - name: Export only rule IDs and locations
+        if: always() && matrix.check == 'sast'
+        run: |
+          jq '{findings: [.results[] | {check_id,path,start}], errors: (.errors | length)}' "$RUNNER_TEMP/sast.json" > scan.json
+      - name: Resolve Maven dependencies and scan with Trivy
+        if: matrix.check == 'sca'
+        run: |
+          ./mvnw -B org.cyclonedx:cyclonedx-maven-plugin:2.9.1:makeAggregateBom -DincludeTestScope=true
+          docker run --rm -v "$PWD/target:/data:ro" aquasec/trivy:latest sbom \
+            --severity HIGH,CRITICAL --exit-code 1 --format json /data/bom.json > scan.json
+      - name: Gitleaks history scan
+        if: matrix.check == 'secrets'
+        run: |
+          docker run --rm -v "$PWD:/repo:ro" -w /repo zricethezav/gitleaks:v8.24.3 \
+            git --redact=100 --no-banner --log-opts=--all . > /dev/null 2>&1 || {
+              echo 'Gitleaks failed. Inspect locally with redaction enabled.'
+              exit 1
+            }
+          echo 'Gitleaks passed, no secrets detected.'
+      - uses: actions/upload-artifact@v4
+        if: always() && matrix.check != 'secrets'
         with:
-          name: spotbugs-report
-          path: target/spotbugsXml.xml
-          retention-days: 7
-          if-no-files-found: ignore
+          name: ${{ matrix.check }}
+          path: scan.json
 
-
-      - name: Upload JaCoCo coverage report
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: jacoco-report
-          path: target/site/jacoco/
-          retention-days: 7
-          if-no-files-found: ignore
-
-      - name: Upload test results
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: test-results
-          path: target/surefire-reports/
-          if-no-files-found: ignore
-
-  docker-test:
-    needs: build-test
+  tests:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - run: ./mvnw -B clean verify
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: java-reports
+          path: |
+            target/surefire-reports/
+            target/site/jacoco/
+            target/spotbugsXml.xml
+          if-no-files-found: ignore
+
+  image:
+    needs: [tests, security]
     strategy:
       matrix:
         arch: [amd64, arm64]
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
-      - name: Build image for smoke test
-        uses: docker/build-push-action@v6
+      - uses: docker/build-push-action@v6
         with:
           context: .
           platforms: linux/${{ matrix.arch }}
           load: true
-          tags: leaning-cicd:smoke
+          tags: app:${{ matrix.arch }}
           cache-from: type=gha,scope=${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
-      - name: Check HTTP endpoint in container
-        env:
-          PLATFORM: linux/${{ matrix.arch }}
-        run: ./scripts/smoke-test.sh leaning-cicd:smoke "$PLATFORM"
+      - name: E2E API
+        shell: bash
+        run: ./scripts/smoke-test.sh app:${{ matrix.arch }} linux/${{ matrix.arch }} | tee e2e.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e2e-${{ matrix.arch }}
+          path: e2e.txt
+      - if: github.event_name != 'pull_request'
+        run: docker save app:${{ matrix.arch }} -o image.tar
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request'
+        with:
+          name: image-${{ matrix.arch }}
+          path: image.tar
+          retention-days: 1
 
-  docker:
-    needs: docker-test
+  publish:
+    needs: image
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-latest
-
     permissions:
-      contents: read
       packages: write
-
+      contents: read
+    outputs:
+      image: ${{ steps.push.outputs.image }}
+      tag: ${{ steps.push.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
-
-      - name: Log in to GHCR
-        if: github.event_name == 'push'
-        uses: docker/login-action@v3
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: image-*
+      - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/setup-buildx-action@v3
+      - id: push
+        shell: bash
+        run: |
+          repo="ghcr.io/${GITHUB_REPOSITORY,,}"
+          tag="sha-$GITHUB_SHA"
+          for arch in amd64 arm64; do
+            docker load -i "image-$arch/image.tar"
+            docker tag "app:$arch" "$repo:$tag-$arch-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            docker push "$repo:$tag-$arch-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          done
+          unique="$repo:$tag-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          tags=(-t "$repo:$tag" -t "$unique")
+          if [[ $GITHUB_REF == refs/heads/main ]]; then tags+=(-t "$repo:latest"); fi
+          if [[ $GITHUB_REF_NAME =~ ^v([0-9]+\.[0-9]+)\.[0-9]+$ ]]; then
+            tags+=(-t "$repo:${GITHUB_REF_NAME#v}" -t "$repo:${BASH_REMATCH[1]}")
+          fi
+          docker buildx imagetools create "${tags[@]}" \
+            "$repo:$tag-amd64-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            "$repo:$tag-arm64-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          digest=$(docker buildx imagetools inspect "$unique" | awk '/^Digest:/ {print $2}')
+          [[ $digest =~ ^sha256:[a-f0-9]{64}$ ]]
+          echo "image=$repo@$digest" >> "$GITHUB_OUTPUT"
+          echo "tag=$repo:$tag" >> "$GITHUB_OUTPUT"
 
-      - name: Docker metadata tag
-        id: meta
-        uses: docker/metadata-action@v5
+  deploy:
+    needs: publish
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop'
+    concurrency: remote-application
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v4
         with:
-          flavor: latest=false
-          images: ghcr.io/${{ github.repository }}
-          tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=sha
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          pip install 'ansible>=11,<12'
+          ansible-playbook -i 'application,' --syntax-check ansible/deploy.yml
+      - name: Deploy twice and verify idempotence
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_USER: ${{ github.actor }}
+          APP_IMAGE: ${{ needs.publish.outputs.image }}
+        run: ./scripts/deploy.sh
 
-      - name: Docker image build and push
-        uses: docker/build-push-action@v6
+  report:
+    needs: [publish, deploy]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
         with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: ${{ github.event_name == 'push' }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: |
-            type=gha,scope=amd64
-            type=gha,scope=arm64
-          sbom: true
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: java-reports
+          path: target
+      - run: |
+          pip install reportlab
+          python3 scripts/report.py
+        env:
+          IMAGE_TAG: ${{ needs.publish.outputs.tag }}
+          IMAGE_REF: ${{ needs.publish.outputs.image }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: submission
+          path: report.pdf

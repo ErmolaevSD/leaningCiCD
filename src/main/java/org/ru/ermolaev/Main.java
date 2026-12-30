@@ -5,6 +5,7 @@ import com.sun.net.httpserver.HttpServer;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.math.BigDecimal;
 import java.net.InetSocketAddress;
 import java.net.BindException;
 import java.nio.charset.StandardCharsets;
@@ -50,15 +51,33 @@ public class Main {
         return server;
     }
 
+    static String fahrenheit(String query) {
+        if (query == null || !query.matches("celsius=-?[0-9]{1,6}([.][0-9]{1,3})?")) {
+            throw new IllegalArgumentException("Expected celsius=<number>");
+        }
+        BigDecimal celsius = new BigDecimal(query.substring("celsius=".length()));
+        return celsius.multiply(new BigDecimal("1.8")).add(BigDecimal.valueOf(32))
+                .stripTrailingZeros().toPlainString();
+    }
+
     private static void handleRequest(HttpExchange exchange) throws IOException {
         try (exchange) {
-            if (!"/health".equals(exchange.getRequestURI().getPath())) {
+            String path = exchange.getRequestURI().getPath();
+            if (!"/health".equals(path) && !"/convert".equals(path)) {
                 exchange.sendResponseHeaders(404, -1);
             } else if (!"GET".equals(exchange.getRequestMethod())) {
                 exchange.getResponseHeaders().set("Allow", "GET");
                 exchange.sendResponseHeaders(405, -1);
             } else {
-                byte[] response = "Сервер работает".getBytes(StandardCharsets.UTF_8);
+                String result;
+                try {
+                    result = "/health".equals(path) ? "Сервер работает"
+                            : fahrenheit(exchange.getRequestURI().getRawQuery());
+                } catch (IllegalArgumentException e) {
+                    exchange.sendResponseHeaders(400, -1);
+                    return;
+                }
+                byte[] response = result.getBytes(StandardCharsets.UTF_8);
                 exchange.getResponseHeaders().set("Content-Type", "text/plain; charset=utf-8");
                 exchange.sendResponseHeaders(200, response.length);
                 exchange.getResponseBody().write(response);

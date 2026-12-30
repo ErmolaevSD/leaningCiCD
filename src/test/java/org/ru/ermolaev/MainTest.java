@@ -18,6 +18,21 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class MainTest {
 
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"0,32", "-40,-40", "36.6,97.88", "100,212"})
+    void convertsCelsius(String input, String expected) {
+        assertThat(Main.fahrenheit("celsius=" + input)).isEqualTo(expected);
+    }
+
+    @Test
+    void conversionApiHandlesInvalidInput() throws Exception {
+        withServer(server -> {
+            assertThat(sendRequest(server, "/convert?celsius=20", "GET").body()).isEqualTo("68");
+            assertThat(sendRequest(server, "/convert", "GET").statusCode()).isEqualTo(400);
+            assertThat(sendRequest(server, "/convert?celsius=abc", "GET").statusCode()).isEqualTo(400);
+        });
+    }
+
     @Test
     void configuredPort_usesDefaultWhenPortIsNotSet() throws IOException {
         assertThat(Main.configuredPort(Map.of())).isEqualTo(8081);

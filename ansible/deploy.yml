@@ -1,0 +1,60 @@
+---
+- name: Deploy tested GHCR image
+  hosts: application
+  gather_facts: false
+  vars:
+    ansible_host: "{{ lookup('env', 'DEPLOY_HOST') }}"
+    ansible_user: "{{ lookup('env', 'DEPLOY_USER') }}"
+    image: "{{ lookup('env', 'APP_IMAGE') }}"
+  tasks:
+    - name: Require immutable image reference
+      ansible.builtin.assert:
+        that: image is match('^ghcr.io/[a-z0-9._/-]+@sha256:[a-f0-9]{64}$')
+
+    - name: Check local image
+      community.docker.docker_image_info:
+        name: "{{ image }}"
+      register: existing
+      no_log: true
+
+    - name: Fetch missing digest using temporary credentials
+      when: existing.images | length == 0
+      no_log: true
+      block:
+        - name: Pull from GHCR
+          ansible.builtin.shell: |
+            set -eu
+            export DOCKER_CONFIG
+            DOCKER_CONFIG=$(mktemp -d)
+            trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+            docker login ghcr.io -u "$REGISTRY_USER" --password-stdin
+            docker pull "$APP_IMAGE"
+          args:
+            stdin: "{{ lookup('env', 'GHCR_TOKEN') }}"
+          environment:
+            APP_IMAGE: "{{ image }}"
+            REGISTRY_USER: "{{ lookup('env', 'GHCR_USER') }}"
+
+    - name: Maintain one running application
+      community.docker.docker_container:
+        name: leaning-cicd
+        image: "{{ image }}"
+        pull: never
+        image_name_mismatch: ignore
+        state: started
+        restart_policy: unless-stopped
+        published_ports:
+          - "8081:8081"
+      no_log: true
+
+    - name: Verify conversion on the target host
+      ansible.builtin.uri:
+        url: http://127.0.0.1:8081/convert?celsius=36.6
+        return_content: true
+        use_proxy: false
+        timeout: 4
+      register: result
+      until: result.status == 200 and result.content == '97.88'
+      retries: 15
+      delay: 2
+      no_log: true
