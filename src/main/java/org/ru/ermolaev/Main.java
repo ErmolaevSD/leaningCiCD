@@ -32,14 +32,16 @@ public class Main {
             properties.load(config);
         }
 
-        String configuredPort = properties.getProperty("server.port", "8080");
-        if (configuredPort.startsWith("${PORT:") && configuredPort.endsWith("}")) {
-            configuredPort = environment.getOrDefault(
-                    "PORT",
-                    configuredPort.substring(7, configuredPort.length() - 1)
-            );
+        String value = environment.getOrDefault("PORT", properties.getProperty("server.port", "8081"));
+        try {
+            int port = Integer.parseInt(value);
+            if (port < 1 || port > 65535) {
+                throw new NumberFormatException();
+            }
+            return port;
+        } catch (NumberFormatException e) {
+            throw new IOException("Некорректный порт: '" + value + "'. Укажите число от 1 до 65535.", e);
         }
-        return Integer.parseInt(configuredPort);
     }
 
     static HttpServer createServer(int port) throws IOException {
@@ -53,6 +55,7 @@ public class Main {
             if (!"/health".equals(exchange.getRequestURI().getPath())) {
                 exchange.sendResponseHeaders(404, -1);
             } else if (!"GET".equals(exchange.getRequestMethod())) {
+                exchange.getResponseHeaders().set("Allow", "GET");
                 exchange.sendResponseHeaders(405, -1);
             } else {
                 byte[] response = "Сервер работает".getBytes(StandardCharsets.UTF_8);

@@ -12,7 +12,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      checks: write
 
     steps:
       - name: Checkout repository
@@ -28,13 +27,7 @@ jobs:
           cache: 'maven'
 
       - name: Run tests + quality checks
-        run: |
-          if [ -f ./mvnw ]; then
-            chmod +x ./mvnw
-            ./mvnw verify -B
-          else
-            mvn verify -B
-          fi
+        run: ./mvnw verify -B
 
       - name: Upload SpotBugs report
         if: always()
@@ -43,7 +36,7 @@ jobs:
           name: spotbugs-report
           path: target/spotbugsXml.xml
           retention-days: 7
-          if-no-files-found: error
+          if-no-files-found: ignore
 
 
       - name: Upload JaCoCo coverage report
@@ -53,21 +46,44 @@ jobs:
           name: jacoco-report
           path: target/site/jacoco/
           retention-days: 7
-          if-no-files-found: error
+          if-no-files-found: ignore
 
-      - name: Publish Test Report
-        uses: dorny/test-reporter@v3
+      - name: Upload test results
         if: always()
+        uses: actions/upload-artifact@v4
         with:
-          name: Maven Test Results
-          path: "**/target/surefire-reports/TEST-*.xml"
-          reporter: java-junit
-          fail-on-error: false
-          list-tests: failed
-          list-suites: all
+          name: test-results
+          path: target/surefire-reports/
+          if-no-files-found: ignore
+
+  docker-test:
+    needs: build-test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Build image for smoke test
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          load: true
+          tags: leaning-cicd:smoke
+          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
+      - name: Check HTTP endpoint in container
+        env:
+          PLATFORM: linux/${{ matrix.arch }}
+        run: ./scripts/smoke-test.sh leaning-cicd:smoke "$PLATFORM"
 
   docker:
-    needs: build-test
+    needs: docker-test
     runs-on: ubuntu-latest
 
     permissions:
@@ -76,6 +92,7 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
 
       - name: Log in to GHCR
@@ -90,21 +107,23 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
+          flavor: latest=false
           images: ghcr.io/${{ github.repository }}
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=sha
-            type=raw,value=latest
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
 
       - name: Docker image build and push
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@v6
         with:
           context: .
           platforms: linux/amd64,linux/arm64
           push: ${{ github.event_name == 'push' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: |
+            type=gha,scope=amd64
+            type=gha,scope=arm64
           sbom: true

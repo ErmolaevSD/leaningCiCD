@@ -1,6 +1,8 @@
 package org.ru.ermolaev;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
@@ -9,8 +11,10 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.util.Map;
+import java.time.Duration;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class MainTest {
 
@@ -22,6 +26,20 @@ class MainTest {
     @Test
     void configuredPort_usesPortFromEnvironment() throws IOException {
         assertThat(Main.configuredPort(Map.of("PORT", "9090"))).isEqualTo(9090);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", "abc", "0", "-1", "65536", "999999999999"})
+    void configuredPort_rejectsInvalidValues(String value) {
+        assertThatThrownBy(() -> Main.configuredPort(Map.of("PORT", value)))
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining("Укажите число от 1 до 65535");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"1", "65535"})
+    void configuredPort_acceptsBoundaryValues(String value) throws IOException {
+        assertThat(Main.configuredPort(Map.of("PORT", value))).isEqualTo(Integer.parseInt(value));
     }
 
     @Test
@@ -49,6 +67,7 @@ class MainTest {
             HttpResponse<String> response = sendRequest(server, "/health", "POST");
 
             assertThat(response.statusCode()).isEqualTo(405);
+            assertThat(response.headers().firstValue("Allow")).contains("GET");
         });
     }
 
@@ -56,9 +75,10 @@ class MainTest {
             throws IOException, InterruptedException {
         URI uri = URI.create("http://localhost:" + server.getAddress().getPort() + path);
         HttpRequest request = HttpRequest.newBuilder(uri)
+                .timeout(Duration.ofSeconds(5))
                 .method(method, HttpRequest.BodyPublishers.noBody())
                 .build();
-        return HttpClient.newHttpClient().send(request, HttpResponse.BodyHandlers.ofString());
+        return HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build().send(request, HttpResponse.BodyHandlers.ofString());
     }
 
     private static void withServer(ServerTest test) throws IOException, InterruptedException {
